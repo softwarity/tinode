@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 1.0.1
+
 Maintenance release: no change in the server, only in its CI. The images are built again.
 
 ---
