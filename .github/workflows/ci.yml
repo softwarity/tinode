@@ -35,7 +35,7 @@ jobs:
   cipher-image:
     name: Image · cipher
     needs: test
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/_docker.yml
     with:
       image: docker.io/softwarity/tinode-postgres-cipher
@@ -46,7 +46,7 @@ jobs:
   rekey-image:
     name: Image · rekey
     needs: test
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/_docker.yml
     with:
       image: docker.io/softwarity/tinode-postgres-rekey
