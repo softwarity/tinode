@@ -1,9 +1,19 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: ["**"]
   pull_request:
+
+permissions:
+  contents: read
+
+# Each run on main keeps its own group: a push must not cut a release short. A
+# run left behind is harmless, it refuses to release once main has moved.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -42,4 +52,152 @@ jobs:
       image: docker.io/softwarity/tinode-postgres-rekey
       file: tinode-rekey/Dockerfile
       slug: rekey
+    secrets: inherit
+
+  # A release is an approval on a green run, as in plug and polyglot. Every
+  # run on main ends here, waiting on the `release` environment, which requires
+  # a reviewer. What is released is the commit this run tested. The bump rides
+  # in the comment of the approval: empty is a patch, "minor" or "major" say
+  # so. Not approving costs nothing. A commit whose message says [skip release]
+  # offers none.
+  release:
+    name: Release (approve to publish)
+    needs: [test, cipher-image, rekey-image]
+    if: >-
+      github.ref == 'refs/heads/master'
+      && (github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip release]')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.flow.outputs.version }}
+      tag: ${{ steps.flow.outputs.tag }}
+    steps:
+      - name: Read the approval
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          approval=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" \
+            --jq '[.[] | select(.state == "approved") | select(any(.environments[]; .name == "release"))] | last')
+          # GitHub creates an unprotected environment the first time a job
+          # names one, and an unprotected one would release every push.
+          if [ -z "$approval" ] || [ "$approval" = "null" ]; then
+            echo "::error::nobody approved this release: the 'release' environment must require a reviewer (Settings > Environments > release)"
+            exit 1
+          fi
+          comment=$(jq -r '.comment // ""' <<<"$approval")
+          bump=$(printf '%s' "$comment" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          case "$bump" in
+            "") bump="patch" ;;
+            patch|minor|major) ;;
+            *) echo "::error::the approval comment must be empty (patch), minor or major, not '$comment'"; exit 1 ;;
+          esac
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+          echo "approved as a $bump release"
+      # The version commit and the tag are pushed by the release App.
+      - id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ steps.token.outputs.token }}
+      # main must still be the commit this run tested, give or take
+      # documentation pushed with [skip ci].
+      - name: master is still the tested commit
+        env:
+          TESTED: ${{ github.sha }}
+        run: |
+          set -e
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$TESTED" ]; then
+            moved=$(git diff --name-only "$TESTED" "$head" | grep -vxE 'README\.md|RELEASE_NOTES\.md' || true)
+            if [ -n "$moved" ]; then
+              echo "::error::master is at ${head::7} but this run tested ${TESTED::7}, and the difference is more than documentation:"
+              echo "$moved" | sed 's/^/         /'
+              echo "         Run the pipeline on master again, then approve that one."
+              exit 1
+            fi
+            echo "master moved from ${TESTED::7} to ${head::7} by documentation only; releasing ${head::7} with this run's green"
+          fi
+      - name: Who the App commits as
+        id: who
+        env:
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "users/${SLUG}[bot]" --jq .id)
+          echo "name=${SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${id}+${SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+      # This is a fork: the version lives in the git tags, not in a manifest.
+      - name: Version, release notes, commit and tag
+        id: flow
+        uses: softwarity/release-flow@f0b0b4897a59e72e4580b6d3962f9daf919c38af # v1.5.1
+        with:
+          bump: ${{ steps.bump.outputs.bump }}
+          language: tag
+          push: "false"
+          create-release: "false"
+          commit-user-name: ${{ steps.who.outputs.name }}
+          commit-user-email: ${{ steps.who.outputs.email }}
+      # [skip ci]: a pipeline on the version commit would offer a release of the
+      # same code. The images of the version are built below, from the tag.
+      - name: Push the version commit and the tag
+        env:
+          VERSION: ${{ steps.flow.outputs.version }}
+          TAG: ${{ steps.flow.outputs.tag }}
+        run: |
+          set -e
+          git commit --amend --reset-author -m "$VERSION [skip ci]"
+          git tag -f "$TAG"
+          git push --atomic origin HEAD:master "refs/tags/$TAG"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: ${{ steps.flow.outputs.version }}
+          TAG: ${{ steps.flow.outputs.tag }}
+          NOTES: ${{ steps.flow.outputs.notes }}
+        run: |
+          set -e
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          # The version is out already: an API hiccup must not leave it without
+          # its release.
+          for i in 1 2 3 4 5; do
+            gh release view "$TAG" >/dev/null 2>&1 && break
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 5))
+          done
+          echo "## Released $VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  release-cipher-image:
+    name: Released image · cipher
+    needs: release
+    uses: ./.github/workflows/_docker.yml
+    with:
+      image: docker.io/softwarity/tinode-postgres-cipher
+      file: Dockerfile
+      slug: cipher
+      version: ${{ needs.release.outputs.version }}
+    secrets: inherit
+
+  release-rekey-image:
+    name: Released image · rekey
+    needs: release
+    uses: ./.github/workflows/_docker.yml
+    with:
+      image: docker.io/softwarity/tinode-postgres-rekey
+      file: tinode-rekey/Dockerfile
+      slug: rekey
+      version: ${{ needs.release.outputs.version }}
     secrets: inherit
