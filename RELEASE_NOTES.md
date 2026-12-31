@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 1.0.0
+
 First numbered release of the fork, based on upstream Tinode v0.25.3.
 
 ### Features
